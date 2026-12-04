@@ -399,7 +399,6 @@ class fyers_utitlity:
             self.refresh_token = refresh_token
             #self.access_token = self.__get_access_token_by_refresh_token()
             self.access_token = self.__getAccessToken()
-            print("AppID: ", self.app_id, "Access Token: ", self.access_token)
             # FyersModel opens fyersApi.log/fyersRequests.log under log_path via
             # logging.FileHandler, which raises FileNotFoundError if the dir doesn't exist yet.
             os.makedirs(self.logs_path, exist_ok=True)
@@ -550,7 +549,6 @@ class fyers_utitlity:
 
     #p_option_type - CE or PE
     def get_option_name(self, p_symbol:str, p_str_date:str, p_is_month_expiry, p_str_option_price, p_option_type:str):
-        print(p_symbol, p_str_date)
         l_str_option_format = self.convert_expiry_date_to_option_format(p_str_date, p_is_month_expiry)
         return p_symbol + l_str_option_format + p_str_option_price + p_option_type
 
@@ -599,7 +597,6 @@ class fyers_utitlity:
                                   exchange="NSE", market_type="EQ",lst_market_type = None):
         dict_stock_data = {}
         i_market_type_index = 0
-        print("List of stocks: ", lst_stocks)
         for stock in lst_stocks:
             #if the list of market type is provided then use from list or use market type
             if not lst_market_type == None:
@@ -657,7 +654,6 @@ class fyers_utitlity:
         response = None
         dict_request = {"symbol": ticker, "resolution": interval, "date_format": "1", "range_from": str_from_date,
                         "range_to": str_to_date, "cont_flag": "1"}
-        print(dict_request)
         while retry_number < FYERS_API_RETRY_COUNT:
             try:
                 _wait_for_fyers_history_slot()
