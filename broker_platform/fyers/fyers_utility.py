@@ -878,7 +878,7 @@ class fyers_utitlity:
         while retry_number <= FYERS_API_RETRY_COUNT:
             try:
                 response = self.fyers.cancel_order(dict_request)
-                print("response", response)
+                #print("response", response)
                 if response["s"] == "ok":
                     resp_order_id = order_id
                     break
