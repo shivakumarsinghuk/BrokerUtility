@@ -4,9 +4,11 @@ Zerodha Kite Connect - Historical Data
 
 """
 import re
+import threading
 import time
 
 from kiteconnect import KiteConnect
+from requests.exceptions import Timeout
 import logging
 import os
 from selenium import webdriver
@@ -61,6 +63,8 @@ class kite_utitlity:
     OPTION_MARKET_TYPE = "OPT"
 
     def __init__(self,user_name, client_id, secret_id, pin, totp, phone_no, manual_login=False):
+        self._historical_option_center_cache = {}
+        self._historical_option_center_lock = threading.Lock()
         #generate trading session
         try:
             self.user_name = user_name
@@ -181,24 +185,35 @@ class kite_utitlity:
         return f"{symbol}{split_data[2][-2:]}{split_data[1].upper()}FUT"
 
     def get_historical_option_center(self, symbol, expiry, timestamp):
-        """Return the nearest 50-point strike to NIFTY's last closed future candle."""
+        """Return the nearest 50-point strike to the last closed future candle.
+
+        The replay calls this for every main candle. Fetch the future's full-day minute
+        candles once per symbol/date and reuse them for subsequent cutoff lookups.
+        """
         underlying = str(symbol).split(":")[-1].replace("-INDEX", "").strip()
         underlying = {"NIFTY50": "NIFTY", "NIFTYBANK": "BANKNIFTY"}.get(underlying, underlying)
         future_symbol = self.get_future_name(underlying, expiry)
         trade_date = timestamp.split(" ")[0]
-        candles = self.fetchOHLC(
-            future_symbol,
-            f"{trade_date} 09:15:00",
-            timestamp,
-            interval="minute",
-            all_data=True,
-            exchange="NFO",
-            market_type="FUT",
-        )
+        cache_key = (future_symbol, trade_date)
+        with self._historical_option_center_lock:
+            if cache_key not in self._historical_option_center_cache:
+                candles = self.fetchOHLC(
+                    future_symbol,
+                    f"{trade_date} 09:15:00",
+                    f"{trade_date} 15:30:00",
+                    interval="minute",
+                    all_data=True,
+                    exchange="NFO",
+                    market_type="FUT",
+                )
+                if candles is None or candles.empty:
+                    return None
+                self._historical_option_center_cache[cache_key] = (
+                    candles, pd.to_datetime(candles[DATE_TIME]).dt.tz_localize(None))
+            candles, candle_times = self._historical_option_center_cache[cache_key]
         if candles is None or candles.empty:
             return None
 
-        candle_times = pd.to_datetime(candles[DATE_TIME]).dt.tz_localize(None)
         cutoff = pd.Timestamp(timestamp)
         closed_candles = candles[(candle_times + pd.Timedelta(minutes=1) <= cutoff).values]
         if closed_candles.empty:
@@ -298,11 +313,9 @@ class kite_utitlity:
         # place the order
         retry_number = 1
         response = self.kite.order_history(order_id)
-        print("Response: ", response)
 
         data = pd.DataFrame(response)
 
-        print("order info data: ", data['variety'][0])
         status = ""
         #check whether order id complete or not
         status = data["status"].iloc[-1]
@@ -317,7 +330,11 @@ class kite_utitlity:
 
         cls_order_info = order_info(stock=data["tradingsymbol"].iloc[-1],
                                     transaction_type=data["transaction_type"].iloc[-1],
-                                    price=data["price"].iloc[-1], status=status, variety=data["variety"][0])
+                                    price=data["price"].iloc[-1], status=status, variety=data["variety"][0],
+                                    filled_quantity=int(data["filled_quantity"].iloc[-1]
+                                                        if pd.notna(data["filled_quantity"].iloc[-1]) else 0),
+                                    average_price=float(data["average_price"].iloc[-1]
+                                                        if pd.notna(data["average_price"].iloc[-1]) else 0.0))
         return cls_order_info
 
     def isSymbolTraded(self, order_info, tradingsymbol, product="MIS"):
@@ -365,6 +382,10 @@ class kite_utitlity:
             match = re.search(r"(\d+)(CE|PE)$", trading_symbol)
             if not match:
                 continue
+            try:
+                strike_price = int(float(instrument.get("strike")))
+            except (TypeError, ValueError):
+                continue
 
             try:
                 expiry = pd.to_datetime(instrument.get("expiry")).date()
@@ -373,7 +394,7 @@ class kite_utitlity:
             if expiry < today:
                 continue
 
-            contracts.append((instrument, trading_symbol, int(match.group(1)), match.group(2), expiry))
+            contracts.append((instrument, trading_symbol, strike_price, match.group(2), expiry))
 
         if contracts:
             nearest_expiry = min(contract[4] for contract in contracts)
@@ -438,9 +459,13 @@ class kite_utitlity:
                 continue
             if instrument_expiry != target_expiry:
                 continue
+            try:
+                strike_price = int(float(instrument.get("strike")))
+            except (TypeError, ValueError):
+                continue
             contracts.append({
                 "symbol": trading_symbol,
-                "strike_price": int(match.group(1)),
+                "strike_price": strike_price,
             })
 
         return sorted(contracts, key=lambda contract: contract["strike_price"])
@@ -465,7 +490,15 @@ class kite_utitlity:
                 l_stock = "NFO:" + self.__get_option_name(p_get_quote_req.symbol)
 
         while retry_number < KITE_API_RETRY_COUNT:
-            response = self.kite.quote(l_stock)
+            try:
+                response = self.kite.quote(l_stock)
+            except Timeout as error:
+                retry_number += 1
+                print(f"Kite quote timed out for {l_stock} "
+                      f"(attempt {retry_number}/{KITE_API_RETRY_COUNT}): {error}")
+                if retry_number < KITE_API_RETRY_COUNT:
+                    time.sleep(KITE_API_RETRY_TIME)
+                continue
             #print("response: ", response)
             if not response == None and l_stock in response:
                 response = response[l_stock]
@@ -475,6 +508,10 @@ class kite_utitlity:
                 print(f"No quote data for {l_stock}; response keys/type: {response_keys}")
                 retry_number = retry_number + 1
         return response
+
+    @staticmethod
+    def get_nifty_index_quote_request():
+        return get_quote_request_data("NIFTY", "")
 
     def get_quotes(self, p_lst_get_quote_data_req, p_exchange="NSE"):
         dict_quote_data = {}
@@ -508,7 +545,8 @@ class kite_utitlity:
                     sl_price=0.0,
                     profit_price=0.0,
                     trail_price=0.0,
-                    amo="No"):
+                    amo="No",
+                    market_protection=None):
         #change transaction type to lower
         order_id = ""
         transaction_type = transaction_type.lower()
@@ -520,6 +558,17 @@ class kite_utitlity:
             exchange = "NFO"
             if not tradingsymbol == "NIFTY":
                 tradingsymbol = self.__get_option_name(tradingsymbol)
+        elif market_type.upper() in ("OPT", "FUT"):
+            exchange = "NFO"
+            if ":" in tradingsymbol:
+                symbol_exchange, tradingsymbol = tradingsymbol.split(":", 1)
+                if symbol_exchange.upper() != "NFO":
+                    raise ValueError(
+                        f"Expected an NFO trading symbol for {market_type} order, got "
+                        f"{symbol_exchange}:{tradingsymbol}")
+
+        if market_protection is None and order_type.upper() == "MARKET":
+            market_protection = -1
 
         print("Kite Place Order for: ", tradingsymbol, exchange, price, trigger_price, variety)
         # for testing
@@ -547,7 +596,8 @@ class kite_utitlity:
                             iceberg_legs=iceberg_legs,
                             iceberg_quantity=iceberg_quantity,
                             auction_number=auction_number,
-                            tag=tag)
+                            tag=tag,
+                            market_protection=market_protection)
                 print("order_id: ", order_id)
                 if not order_id == "":
                     break
@@ -570,13 +620,16 @@ class kite_utitlity:
                      order_type=None,
                      trigger_price=None,
                      validity=None,
-                     disclosed_quantity=None):
+                     disclosed_quantity=None,
+                     market_protection=None):
 
         retry_number = 1
         resp_order_id = ""
         #for testing
         #variety = "amo"
         order_info_data: order_info = self.getOrderInfoByOrderId(order_id)
+        if market_protection is None and order_type is not None and order_type.upper() == "MARKET":
+            market_protection = -1
         while retry_number <= KITE_API_RETRY_COUNT:
             try:
                 resp_order_id = self.kite.modify_order(
@@ -588,7 +641,8 @@ class kite_utitlity:
                      order_type=order_type,
                      trigger_price=trigger_price,
                      validity=validity,
-                     disclosed_quantity=disclosed_quantity)
+                     disclosed_quantity=disclosed_quantity,
+                     market_protection=market_protection)
 
                 if not resp_order_id == "":
                     break

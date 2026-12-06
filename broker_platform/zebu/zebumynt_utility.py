@@ -417,6 +417,10 @@ class zebumynt_utitlity:
                 retry_number = retry_number + 1
         return response
 
+    @staticmethod
+    def get_nifty_index_quote_request():
+        return get_quote_request_data("NIFTY50-INDEX", "INDEX")
+
     def get_future_name(self, symbol:str, expiry_date:str):
         split_data = expiry_date.split("-")
         return f"{symbol}{split_data[0]}{split_data[1]}{split_data[2][-2:]}F"
@@ -478,6 +482,8 @@ class zebumynt_utitlity:
                 obj_order_data.price = response[0]['prc']
                 obj_order_data.quantity = response[0]['qty']
                 obj_order_data.trans_type = response[0]['tsym'].replace("-EQ","")
+                obj_order_data.filled_quantity = int(response[0].get('fillshares') or 0)
+                obj_order_data.average_price = float(response[0].get('avgprc') or 0.0)
                 break
             else:
                 retry_number = retry_number + 1
@@ -642,4 +648,3 @@ class zebumynt_utitlity:
 
 
     # --------------PRIVATE METHODS END----------------------------------------
-

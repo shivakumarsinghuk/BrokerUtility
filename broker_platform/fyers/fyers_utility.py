@@ -19,7 +19,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from DataTypes.defines import *
-from DataTypes.trade_data import quote_data
+from DataTypes.trade_data import get_quote_request_data, quote_data
 import datetime as dt
 from zoneinfo import ZoneInfo
 import threading
@@ -157,6 +157,8 @@ class fyers_data_websocket:
         self.logs_path = logs_path
         self._fyers = None
         self._ticks = []
+        self._ticks_by_symbol = {}
+        self._latest_ticks = {}
         # Callbacks only enqueue a shallow copy; DataFrame creation is deferred
         # until the consumer asks for a snapshot.
         self._incoming_ticks = queue.SimpleQueue()
@@ -312,14 +314,37 @@ class fyers_data_websocket:
         The snapshot contains all ticks received since this socket was created;
         calling the accessor does not consume or remove previously returned rows.
         """
+        return self._get_tick_data()
+
+    def get_tick_data_for_symbols(self, p_symbols):
+        """Return the retained tick history for only the requested feed symbols."""
+        return self._get_tick_data(p_symbols)
+
+    def get_latest_tick_data(self, p_symbols):
+        """Return only the latest retained tick for each requested feed symbol."""
+        return self._get_tick_data(p_symbols, latest_only=True)
+
+    def _get_tick_data(self, p_symbols=None, latest_only=False):
         with self._tick_lock:
             while True:
                 try:
-                    self._ticks.append(self._incoming_ticks.get_nowait())
+                    tick = self._incoming_ticks.get_nowait()
                 except queue.Empty:
                     break
-            ticks = [dict(tick) for tick in self._ticks]
-        return pd.DataFrame.from_records(ticks)
+                self._ticks.append(tick)
+                symbol = str(tick["symbol"])
+                self._ticks_by_symbol.setdefault(symbol, []).append(tick)
+                self._latest_ticks[symbol] = tick
+
+            if p_symbols is None:
+                ticks = self._ticks
+            elif latest_only:
+                ticks = [self._latest_ticks[symbol] for symbol in p_symbols
+                         if symbol in self._latest_ticks]
+            else:
+                ticks = [tick for symbol in p_symbols
+                         for tick in self._ticks_by_symbol.get(symbol, ())]
+            return pd.DataFrame.from_records([dict(tick) for tick in ticks])
 
     def close(self):
         """Stop SDK reconnects, close the socket, and stop the subscription worker."""
@@ -374,7 +399,6 @@ class fyers_utitlity:
             self.refresh_token = refresh_token
             #self.access_token = self.__get_access_token_by_refresh_token()
             self.access_token = self.__getAccessToken()
-            print("AppID: ", self.app_id, "Access Token: ", self.access_token)
             # FyersModel opens fyersApi.log/fyersRequests.log under log_path via
             # logging.FileHandler, which raises FileNotFoundError if the dir doesn't exist yet.
             os.makedirs(self.logs_path, exist_ok=True)
@@ -417,6 +441,10 @@ class fyers_utitlity:
         if p_market_type not in ("", "FUT"):
             symbol += "-" + p_market_type
         return symbol
+
+    @staticmethod
+    def get_nifty_index_quote_request():
+        return get_quote_request_data("NIFTY50-INDEX", "")
 
     def __get_access_token_by_refresh_token(self):
         hash_val = hashlib.sha256(f"{self.app_id}:{self.secret_id}".encode())
@@ -521,7 +549,6 @@ class fyers_utitlity:
 
     #p_option_type - CE or PE
     def get_option_name(self, p_symbol:str, p_str_date:str, p_is_month_expiry, p_str_option_price, p_option_type:str):
-        print(p_symbol, p_str_date)
         l_str_option_format = self.convert_expiry_date_to_option_format(p_str_date, p_is_month_expiry)
         return p_symbol + l_str_option_format + p_str_option_price + p_option_type
 
@@ -570,7 +597,6 @@ class fyers_utitlity:
                                   exchange="NSE", market_type="EQ",lst_market_type = None):
         dict_stock_data = {}
         i_market_type_index = 0
-        print("List of stocks: ", lst_stocks)
         for stock in lst_stocks:
             #if the list of market type is provided then use from list or use market type
             if not lst_market_type == None:
@@ -628,7 +654,6 @@ class fyers_utitlity:
         response = None
         dict_request = {"symbol": ticker, "resolution": interval, "date_format": "1", "range_from": str_from_date,
                         "range_to": str_to_date, "cont_flag": "1"}
-        print(dict_request)
         while retry_number < FYERS_API_RETRY_COUNT:
             try:
                 _wait_for_fyers_history_slot()
@@ -811,12 +836,21 @@ class fyers_utitlity:
         # variety = "amo"
         resp_order_id = ""
         retry_number = 1
+        order_type_code = {"LIMIT": 1, "MARKET": 2, "SL-M": 3, "SL": 4}.get(
+            str(order_type or "LIMIT").upper())
+        if order_type_code is None:
+            print("Unsupported order type while modifying order", order_id, order_type)
+            return resp_order_id
         dict_request = {
             "id": order_id,
-            "type": 1,
-            "limitPrice": price,
-            "stopLoss": trigger_price
+            "type": order_type_code,
+            "limitPrice": price or 0,
+            "stopPrice": trigger_price or 0,
         }
+        if quantity is not None:
+            dict_request["qty"] = quantity
+        if validity is not None:
+            dict_request["validity"] = validity
         while retry_number <= FYERS_API_RETRY_COUNT:
             try:
                 response = self.fyers.modify_order(dict_request)
@@ -844,7 +878,7 @@ class fyers_utitlity:
         while retry_number <= FYERS_API_RETRY_COUNT:
             try:
                 response = self.fyers.cancel_order(dict_request)
-                print("response", response)
+                #print("response", response)
                 if response["s"] == "ok":
                     resp_order_id = order_id
                     break
@@ -902,26 +936,27 @@ class fyers_utitlity:
         dict_request = {"id": order_id}
         data = self.fyers.orderbook(dict_request)
 
-        # check whether order id complete or not
-        status = data['orderBook'][0]['status']
-        if status == 2 or status == 4:
+        order = data['orderBook'][0]
+        # Fyers status codes: 2=traded; 4/6/7=pending, open, or trigger-pending.
+        status_code = order['status']
+        if status_code == 2:
             status = DEFINE_TRADE_COMPLETE
-        # check whether order is cancelled or rejected
-        elif status == 6:
+        elif status_code in (4, 6, 7):
             status = DEFINE_TRADE_OPEN
         else:
             status = DEFINE_NOT_TRADED
 
         #check whether it is buy or sell
-        if data['orderBook'][0]['side'] == -1:
+        if order['side'] == -1:
             transaction_type = "sell"
         else:
             transaction_type = "buy"
 
-
-        cls_order_info = order_info(stock=data['orderBook'][0]['ex_sym'],
+        cls_order_info = order_info(stock=order['ex_sym'],
                                     transaction_type=transaction_type,
-                                    price=data['orderBook'][0]['limitPrice'], status=status)
+                                    price=float(order.get('limitPrice') or 0.0), status=status,
+                                    filled_quantity=int(order.get('filledQty') or 0),
+                                    average_price=float(order.get('tradedPrice') or 0.0))
 
         return cls_order_info
 
@@ -1023,4 +1058,3 @@ class fyers_utitlity:
             l_str_date = lst_split_date[2]
 
         return (l_str_year + l_str_month + l_str_date)
-
