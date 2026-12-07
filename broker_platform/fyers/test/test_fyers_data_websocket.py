@@ -184,6 +184,16 @@ class FyersDataWebsocketTests(unittest.TestCase):
             finally:
                 websocket.close()
 
+    def test_broker_factory_does_not_create_socket_when_disabled(self):
+        broker = object.__new__(fyers_utitlity)
+        broker.data_websocket = None
+        broker.data_websocket_enabled = False
+
+        with patch.object(fyers_utility_module, "fyers_data_websocket") as websocket_factory:
+            self.assertIsNone(broker.get_data_websocket())
+
+        websocket_factory.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

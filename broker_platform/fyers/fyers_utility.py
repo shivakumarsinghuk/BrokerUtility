@@ -384,6 +384,7 @@ class fyers_utitlity:
     def __init__(self, user_name, client_id, secret_id, pin, totp, phone_no, refresh_token=""):
         #generate trading session
         self.data_websocket = None
+        self.data_websocket_enabled = True
         try:
             self.is_running = False
             self.logs_path = os.getcwd() + "/Logs/"
@@ -415,7 +416,12 @@ class fyers_utitlity:
     def get_running_status(self):
         return self.is_running
 
+    def set_data_websocket_enabled(self, enabled):
+        self.data_websocket_enabled = bool(enabled)
+
     def get_data_websocket(self):
+        if not getattr(self, "data_websocket_enabled", True):
+            return None
         global _fyers_data_websocket_instance
         with _fyers_data_websocket_lock:
             if self.data_websocket is not None and not self.data_websocket._is_closed:
